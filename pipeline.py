@@ -15,6 +15,7 @@ import zipfile
 import joblib
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
@@ -52,7 +53,26 @@ def write_json(path, value):
 
 
 def load_data(archive_path):
-    """Читает только телеметрию и размер справочника, без распаковки ZIP."""
+    """Читает подготовленный Parquet или исходную телеметрию из ZIP."""
+    if Path(archive_path).suffix == ".parquet":
+        table = pq.read_table(archive_path)
+        metadata = table.schema.metadata or {}
+        if b"telemetry_profile" not in metadata:
+            raise ValueError("В Parquet нет профиля данных; используйте prepare_data.py")
+        profile = json.loads(metadata[b"telemetry_profile"])
+        frame = table.to_pandas()
+        required = {"ts", "node_id", "failure"}
+        if required - set(frame.columns) or not frame["failure"].isin([0, 1]).all():
+            raise ValueError("Некорректная схема или метка в Parquet")
+        frame["ts"] = pd.to_datetime(frame["ts"], errors="raise")
+        if frame[list(required)].isna().any().any():
+            raise ValueError("Пропуски в ts/node_id/failure")
+        if profile["rows"] != len(frame) or profile["source_nodes"] <= 0:
+            raise ValueError("Профиль Parquet не соответствует данным")
+        if {"level", "message"} & set(frame.columns):
+            raise ValueError("В подготовленных данных не должно быть level/message")
+        LOGGER.info("Признаки из Parquet: %s", profile)
+        return frame, profile
     with zipfile.ZipFile(archive_path) as archive:
         names = sorted(n for n in archive.namelist() if n.startswith("out/raw/telemetry/") and n.endswith("/telemetry.jsonl"))
         late = sorted(n for n in archive.namelist() if n.startswith("out/late_delivery/telemetry/") and n.endswith("/telemetry.jsonl"))
@@ -101,6 +121,7 @@ def preprocess(frame, config):
     if np.isinf(X.to_numpy()).any():
         raise ValueError("Бесконечные значения в признаках")
     y = frame["failure"]
+    # Записи одного узла могут попасть в разные части; для эксплуатации нужен group split.
     idx_train_val, idx_test = train_test_split(np.arange(len(frame)), test_size=test, stratify=y, random_state=config["random_state"])
     idx_train, idx_val = train_test_split(idx_train_val, test_size=val / (1 - test), stratify=y.iloc[idx_train_val], random_state=config["random_state"])
     splits = {name: (X.iloc[idx], y.iloc[idx], idx) for name, idx in [("train", idx_train), ("validation", idx_val), ("test", idx_test)]}
@@ -226,7 +247,7 @@ def run_pipeline(config_path, data_path=None, output_path=None, force=False):
     with (output / ".pipeline.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            versions = {p: importlib.metadata.version(p) for p in ["numpy", "pandas", "scipy", "scikit-learn", "joblib", "threadpoolctl"]}
+            versions = {p: importlib.metadata.version(p) for p in ["numpy", "pandas", "scipy", "scikit-learn", "joblib", "threadpoolctl", "pyarrow"]}
             versions["python"] = platform.python_version()
             semantic_config = {k: v for k, v in config.items() if k not in {"data", "artifacts", "logging"}}
             provenance = {"archive_sha256": digest(archive), "code_sha256": digest(__file__), "config": semantic_config, "versions": versions}
@@ -257,7 +278,7 @@ def run_pipeline(config_path, data_path=None, output_path=None, force=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
-    parser.add_argument("--data", help="Путь к out.zip; перекрывает конфиг")
+    parser.add_argument("--data", help="Путь к features.parquet или out.zip; перекрывает конфиг")
     parser.add_argument("--output", help="Каталог артефактов; перекрывает конфиг")
     parser.add_argument("--force", action="store_true", help="Пересчитать даже при валидном кэше")
     args = parser.parse_args()

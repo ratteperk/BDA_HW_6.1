@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest==8.3.4
+dvc==3.67.1
+dvc-gdrive==3.0.1

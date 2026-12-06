@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ДЗ 6.2 — Обнаружение сбоев по телеметрии</title>
+<style>
+:root { color-scheme: light; --purple:#51358b; --orange:#f16a37; --ink:#24212a; }
+* { box-sizing:border-box; }
+body { margin:0; background:#e9e7ed; color:var(--ink); font-family:Arial,sans-serif; }
+main { min-height:100vh; display:grid; place-items:center; }
+.slide { display:none; position:relative; width:min(100vw,177.77vh); aspect-ratio:16/9; padding:5.1% 6%; background:white; overflow:hidden; }
+.slide.active { display:flex; flex-direction:column; }
+.kicker { color:var(--purple); font-weight:700; font-size:clamp(12px,1.35vw,22px); margin:0 0 3%; }
+h1 { font-size:clamp(28px,4.7vw,72px); line-height:1.07; letter-spacing:-.03em; margin:4% 0; max-width:90%; }
+h2 { font-size:clamp(23px,3.2vw,49px); line-height:1.1; margin:0 0 4%; letter-spacing:-.02em; }
+p, li { font-size:clamp(15px,2.1vw,32px); line-height:1.38; }
+p { margin:0 0 2.5%; }
+ul { margin:0; padding-left:1.1em; }
+li { padding-left:.2em; margin-bottom:2.4%; }
+.subtitle { max-width:90%; color:#625b6c; }
+.accent { color:var(--purple); }
+.large { font-size:clamp(28px,5.4vw,82px); font-weight:700; color:var(--purple); line-height:1; }
+.metrics { display:table; width:100%; table-layout:fixed; margin:0 0 4%; }
+.metrics > div { display:table-cell; width:33.33%; vertical-align:top; }
+.metrics p { font-size:clamp(12px,1.5vw,23px); margin-top:12px; }
+.small { color:#625b6c; font-size:clamp(12px,1.6vw,24px); }
+footer { margin-top:auto; padding-top:2%; display:flex; justify-content:space-between; color:#746d7c; font-size:clamp(10px,1.1vw,17px); }
+code { font-family:monospace; color:var(--purple); font-size:.86em; }
+.flow { padding-left:0; list-style:none; }
+.flow li { margin-bottom:1.8%; }
+.flow b { display:inline-block; min-width:17%; color:var(--purple); }
+.note { border-left:5px solid var(--orange); padding-left:2%; }
+.controls { position:fixed; bottom:10px; left:50%; transform:translateX(-50%); display:flex; align-items:center; gap:14px; background:#fff; border:1px solid #ddd7e8; padding:7px 12px; border-radius:6px; font-size:14px; }
+button { border:0; background:var(--purple); color:white; padding:7px 12px; cursor:pointer; font:inherit; border-radius:3px; }
+button:focus-visible { outline:3px solid var(--orange); }
+@media print {
+ @page { size: 13.333in 7.5in; margin:0; }
+ body,main { display:block; background:white; }
+ .slide,.slide.active { display:block; width:13.333in; height:7.5in; page-break-after:always; padding:.65in .8in; }
+ .slide:last-child { page-break-after:auto; }
+ h1 { font-size:46pt; } h2 { font-size:32pt; } p,li { font-size:22pt; }
+ .kicker { font-size:15pt; } .small { font-size:17pt; } footer {font-size:11pt;}
+ .large {font-size:56pt;} .metrics p {font-size:16pt;} .controls {display:none;}
+ footer {position:absolute;bottom:.4in;left:.8in;right:.8in;padding:0;}
+}
+</style>
+</head>
+<body>
+<main>
+<section class="slide active" aria-label="Слайд 1. Титул">
+<p class="kicker">РТК ИТ &nbsp; / &nbsp; Аналитика больших данных</p>
+<h1>Обнаружение сбоев<br>по телеметрии</h1>
+<p class="subtitle">ДЗ 6.2<br>Версии данных, запуск сервисов и автоматические проверки</p>
+<footer><span>Продолжение проекта ДЗ 6.1</span><span>1 / 6</span></footer>
+</section>
+<section class="slide" aria-label="Слайд 2. Проблема и задача">
+<p class="kicker">Проблема и задача</p>
+<h2>Как найти сбой<br>и оценить нагрузку на инженера</h2>
+<ul>
+<li>Я использую измерения узла: ошибки, задержку, нагрузку и температуру.</li>
+<li>Определяю сбой по метке ERROR. Саму метку и текст сообщения исключаю из признаков.</li>
+<li>Продолжаю телеметрию из прошлых ДЗ, где уже проверил признаки и модель.</li>
+</ul>
+<footer><span>Цель: обнаружение сбоя по текущей записи</span><span>2 / 6</span></footer>
+</section>
+<section class="slide" aria-label="Слайд 3. Архитектура">
+<p class="kicker">Архитектура</p>
+<h2>Данные, модель и дашборд</h2>
+<ol class="flow">
+<li><b>Данные</b> ZIP, подготовка признаков, Parquet под управлением DVC</li>
+<li><b>Конвейер</b> Преобразования, регрессия, порог на validation</li>
+<li><b>Результаты</b> Модель в volume, метрики и тревоги в PostgreSQL</li>
+<li><b>BI</b> Grafana показывает качество и нагрузку по суткам</li>
+</ol>
+<p class="small note">Код храню в GitHub. Google Drive использую как DVC remote.<br>Compose запускает pipeline, db и bi.</p>
+<footer><span>Полная схема: architecture.md</span><span>3 / 6</span></footer>
+</section>
+<section class="slide" aria-label="Слайд 4. Демо и результаты">
+<p class="kicker">Демо и результаты</p>
+<h2>Качество на тестовой выборке</h2>
+<div class="metrics">
+<div><div class="large">1.0000</div><p>PR-AUC</p></div>
+<div><div class="large">1</div><p>Ложная тревога</p></div>
+<div><div class="large">0</div><p>Пропущенных сбоев</p></div>
+</div>
+<p>1 849 246 записей, 2 697 сбоев. Порог 0.1.</p>
+<p class="small">В демо я запускаю <code>docker compose up --build</code><br>и открываю дашборд Grafana на localhost:3000.</p>
+<footer><span>PR-AUC: average precision. Все сбои относятся к одним суткам.</span><span>4 / 6</span></footer>
+</section>
+<section class="slide" aria-label="Слайд 5. Надёжность">
+<p class="kicker">Надёжность</p>
+<h2>Повторный запуск<br>сохраняет результат</h2>
+<ul>
+<li>DVC фиксирует версию признаков. Git хранит код и файл с хешем данных.</li>
+<li>При совпадении хешей использую кэш. В базе обновляю тот же расчёт без дубликатов.</li>
+<li>Шесть тестов проверяют конвейер. На push GitHub Actions запускает pytest и сборку образа.</li>
+</ul>
+<footer><span>Для принудительного пересчёта использую --force</span><span>5 / 6</span></footer>
+</section>
+<section class="slide" aria-label="Слайд 6. Улучшения и выводы">
+<p class="kicker">Улучшения и выводы</p>
+<h2>Высокого качества модели<br>недостаточно для мониторинга</h2>
+<p class="note"><strong class="accent">888 тревог</strong> на инженера за смену<br>в сутки инцидента при бюджете <strong>20</strong>.</p>
+<ul>
+<li>Я бы объединил повторные уведомления по узлу или инциденту.</li>
+<li>Следующая проверка: разделение по узлам и новые периоды с другими сбоями.</li>
+</ul>
+<p class="small">Текущее разбиение по записям может завышать качество.<br>В метриках я явно отмечаю, что бюджет тревог не соблюдается.</p>
+<footer><span>Нагрузка на смену рассчитана при равномерном потоке за сутки</span><span>6 / 6</span></footer>
+</section>
+</main>
+<nav class="controls" aria-label="Управление презентацией">
+<button id="prev" type="button">Назад</button><span id="counter" aria-live="polite">1 / 6</span><button id="next" type="button">Далее</button><button id="full" type="button">Полный экран</button>
+</nav>
+<script>
+const slides = [...document.querySelectorAll('.slide')];
+let index = 0;
+function show(value) {
+  index = Math.max(0, Math.min(slides.length-1, value));
+  slides.forEach((s,i) => {s.classList.toggle('active',i===index);s.setAttribute('aria-hidden',i===index?'false':'true');});
+  document.getElementById('counter').textContent = `${index+1} / ${slides.length}`;
+  document.getElementById('prev').disabled = index===0;
+  document.getElementById('next').disabled = index===slides.length-1;
+}
+document.getElementById('prev').onclick = () => show(index-1);
+document.getElementById('next').onclick = () => show(index+1);
+document.getElementById('full').onclick = () => {if(document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen();};
+document.addEventListener('keydown', e => {
+  if(['ArrowRight','PageDown',' '].includes(e.key)) {e.preventDefault();show(index+1);}
+  if(['ArrowLeft','PageUp'].includes(e.key)) {e.preventDefault();show(index-1);}
+  if(e.key==='Home') show(0);
+  if(e.key==='End') show(slides.length-1);
+});
+show(0);
+</script>
+</body>
+</html>
