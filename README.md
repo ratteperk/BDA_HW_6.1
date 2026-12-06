@@ -18,33 +18,45 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
-dvc pull
 cp .env.example .env
 ```
 
-При первом обращении к Google Drive DVC запросит вход в аккаунт с доступом к папке.
-Настройка remote сохранена в `.dvc/config`, пароли и локальные настройки — вне Git.
-Если стандартное приложение DVC блокируется Google, нужен собственный OAuth-клиент:
-его параметры задаются через `dvc remote modify --local`, по [инструкции DVC](https://dvc.org/doc/user-guide/data-management/remote-storage/google-drive).
-
-Я выполнил `dvc init` и `dvc add data/features.parquet`. В Git хранится
-`data/features.parquet.dvc`, сам Parquet — в DVC-кэше. Remote указывает на
-[папку BDA_DVC](https://drive.google.com/drive/folders/1Eif8gMiWkEMEtuz4xHpxUYNH350JnzEN).
-Перед сдачей данные нужно загрузить командой `dvc push`, после входа в Google.
-
-Если исходный `out.zip` находится на один уровень выше репозитория, признаки
-можно подготовить заново без скачивания:
+Для подготовки данных из исходного архива:
 
 ```bash
 python prepare_data.py --archive ../out.zip
-dvc add data/features.parquet
-dvc push
-git add data/features.parquet.dvc data/.gitignore
-git commit -m "Update telemetry data"
 ```
 
 `prepare_data.py` читает raw и late_delivery, исключает поля с утечкой и сохраняет
 профиль данных в метаданных Parquet.
+
+### Версионирование DVC
+
+Я выполнил `dvc init`, подключил Google Drive как remote `storage` и добавил данные:
+
+```bash
+dvc add data/features.parquet
+git add data/features.parquet.dvc data/.gitignore
+git commit -m "Update telemetry data"
+```
+
+В Git хранится `data/features.parquet.dvc` с хешем и размером данных. Сам Parquet
+находится в DVC-кэше и исключён из Git. Remote сохранён в `.dvc/config` и указывает
+на [папку BDA_DVC](https://drive.google.com/drive/folders/1Eif8gMiWkEMEtuz4xHpxUYNH350JnzEN).
+
+Для ручной передачи данных я использую структуру DVC-кэша:
+`files/md5/5a/27db9723d86b753d73238047d22e3f`. Папку `files` нужно загрузить
+в BDA_DVC через браузер. Сам файл внутри — это Parquet, названный по хешу.
+
+Для получения данных вручную можно скачать этот файл, назвать его
+`features.parquet`, положить в `data/` и выполнить `dvc add data/features.parquet`.
+Доступ к папке выдаёт её владелец. Исходный `out.zip` также позволяет восстановить
+признаки командой подготовки выше.
+
+Автоматические `dvc push` и `dvc pull` требуют входа через OAuth. При проверке
+Google заблокировал стандартное приложение DVC, поэтому автоматическую
+синхронизацию с Drive я не подтверждаю. Порядок подключения собственного клиента
+есть в [документации DVC](https://dvc.org/doc/user-guide/data-management/remote-storage/google-drive).
 
 ## Запуск
 
