@@ -36,11 +36,19 @@ git add data/features.parquet.dvc data/.gitignore
 git commit -m "Update telemetry data"
 ```
 
-Git хранит описание версии, Parquet находится в DVC-кэше. Для ручной передачи
-в remote нужно загрузить папку `.dvc/cache/files` в указанную папку Google Drive,
-сохранив структуру каталогов. Автоматические `dvc push/pull` не подтверждены:
-Google заблокировал стандартный OAuth-клиент DVC. Данные также можно восстановить
-из исходного архива командой подготовки выше.
+Git хранит описание версии, сам Parquet — в DVC-кэше и Google Drive.
+Загрузка через `dvc push` выполнена; проверка `dvc status --cloud` подтвердила,
+что локальный кэш и remote синхронизированы.
+
+```bash
+dvc push  # загрузить версию данных в Google Drive
+dvc pull  # получить версию данных из Google Drive
+```
+
+Для доступа нужен Google-аккаунт с разрешением на папку и настроенная авторизация.
+Я использую собственный OAuth-клиент по [инструкции DVC](https://dvc.org/doc/user-guide/data-management/remote-storage/google-drive#using-a-custom-google-cloud-project-recommended).
+Его параметры сохраняю через `dvc remote modify --local`, они не попадают в Git.
+Данные также можно восстановить из исходного архива командой подготовки выше.
 
 ## Запуск
 
