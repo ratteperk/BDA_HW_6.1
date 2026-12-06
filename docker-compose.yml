@@ -1,0 +1,57 @@
+name: telemetry-hw62
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env}
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  pipeline:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://telemetry:${POSTGRES_PASSWORD}@db:5432/telemetry
+    volumes:
+      - type: bind
+        source: ./data/features.parquet
+        target: /data/features.parquet
+        read_only: true
+        bind:
+          create_host_path: false
+      - artifacts:/artifacts
+    depends_on:
+      db:
+        condition: service_healthy
+
+  bi:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Copy .env.example to .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:${BI_PORT:-3000}:3000"
+    volumes:
+      - bi_data:/var/lib/grafana
+      - ./bi/provisioning:/etc/grafana/provisioning:ro
+      - ./bi/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      pipeline:
+        condition: service_completed_successfully
+
+volumes:
+  db_data:
+  artifacts:
+  bi_data:

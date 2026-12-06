@@ -2,4 +2,5 @@
 !Dockerfile
 !requirements.txt
 !pipeline.py
+!run_stack.py
 !config.json
