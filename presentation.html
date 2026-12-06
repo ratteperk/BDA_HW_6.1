@@ -26,6 +26,7 @@ li { padding-left:.2em; margin-bottom:2.4%; }
 .metrics p { font-size:clamp(12px,1.5vw,23px); margin-top:12px; }
 .small { color:#625b6c; font-size:clamp(12px,1.6vw,24px); }
 footer { margin-top:auto; padding-top:2%; display:flex; justify-content:space-between; color:#746d7c; font-size:clamp(10px,1.1vw,17px); }
+.code-sample { white-space:pre-wrap; font-family:monospace; font-size:clamp(12px,1.45vw,22px); line-height:1.35; margin:0 0 2%; color:var(--purple); }
 code { font-family:monospace; color:var(--purple); font-size:.86em; }
 .flow { padding-left:0; list-style:none; }
 .flow li { margin-bottom:1.8%; }
@@ -39,6 +40,7 @@ button:focus-visible { outline:3px solid var(--orange); }
  body,main { display:block; background:white; }
  .slide,.slide.active { display:block; width:13.333in; height:7.5in; page-break-after:always; padding:.65in .8in; }
  .slide:last-child { page-break-after:auto; }
+ .code-sample {font-size:15pt;}
  h1 { font-size:46pt; } h2 { font-size:32pt; } p,li { font-size:22pt; }
  .kicker { font-size:15pt; } .small { font-size:17pt; } footer {font-size:11pt;}
  .large {font-size:56pt;} .metrics p {font-size:16pt;} .controls {display:none;}
@@ -85,28 +87,35 @@ button:focus-visible { outline:3px solid var(--orange); }
 <div><div class="large">0</div><p>Пропущенных сбоев</p></div>
 </div>
 <p>1 849 246 записей, 2 697 сбоев. Порог 0.1.</p>
-<p class="small">В демо я запускаю <code>docker compose up --build</code><br>и открываю дашборд Grafana на localhost:3000.</p>
-<footer><span>PR-AUC: average precision. Все сбои относятся к одним суткам.</span><span>4 / 6</span></footer>
+<pre class="code-sample">model = make_pipeline(
+    SimpleImputer(strategy="median", keep_empty_features=True),
+    StandardScaler(),
+    LogisticRegression(**params))
+model.fit(X_train, y_train)</pre>
+<p class="small">Преобразования обучаю только на train. Демо: Grafana и кэш.</p>
+<footer><span>Фрагмент train_model из pipeline.py. PR-AUC: average precision.</span><span>4 / 6</span></footer>
 </section>
 <section class="slide" aria-label="Слайд 5. Надёжность">
 <p class="kicker">Надёжность</p>
-<h2>Повторный запуск<br>сохраняет результат</h2>
+<h2>Проверки перед выпуском</h2>
 <ul>
-<li>DVC фиксирует версию признаков. Git хранит код и файл с хешем данных.</li>
-<li>При совпадении хешей использую кэш. В базе обновляю тот же расчёт без дубликатов.</li>
-<li>Шесть тестов проверяют конвейер. На push GitHub Actions запускает pytest и сборку образа.</li>
+<li>Проверка кода в CI: шесть тестов и сборка Docker-образа должны пройти успешно.</li>
+<li>Проверка порога: recall не ниже 0.95 и нагрузка в пределах бюджета во все сутки validation.</li>
+<li>Git хранит код, DVC фиксирует данные. Кэш и запись по ключу защищают от повторных расчётов и дубликатов.</li>
 </ul>
-<footer><span>Для принудительного пересчёта использую --force</span><span>5 / 6</span></footer>
+<p class="small note">Допустимого порога нет: validation_constraints_feasible=false.<br>Для боевого использования решение ещё нужно доработать.</p>
+<footer><span>CI проверяет код. Автоматического допуска в эксплуатацию пока нет.</span><span>5 / 6</span></footer>
 </section>
 <section class="slide" aria-label="Слайд 6. Улучшения и выводы">
 <p class="kicker">Улучшения и выводы</p>
-<h2>Высокого качества модели<br>недостаточно для мониторинга</h2>
+<h2>Нагрузка и следующие шаги</h2>
 <p class="note"><strong class="accent">888 тревог</strong> на инженера за смену<br>в сутки инцидента при бюджете <strong>20</strong>.</p>
 <ul>
 <li>Я бы объединил повторные уведомления по узлу или инциденту.</li>
-<li>Следующая проверка: разделение по узлам и новые периоды с другими сбоями.</li>
+<li>Проверил бы модель на новых узлах и других инцидентах.</li>
 </ul>
-<p class="small">Текущее разбиение по записям может завышать качество.<br>В метриках я явно отмечаю, что бюджет тревог не соблюдается.</p>
+<p class="small">Отечественная альтернатива BI: Yandex DataLens с PostgreSQL.<br>В учебном стенде оставил Grafana с готовой настройкой через Compose.</p>
+<aside hidden>Источник по DataLens: https://yandex.cloud/ru/docs/datalens/operations/connection/create-postgresql . Поддержку PostgreSQL проверил по документации. DataLens в стенд не подключал.</aside>
 <footer><span>Нагрузка на смену рассчитана при равномерном потоке за сутки</span><span>6 / 6</span></footer>
 </section>
 </main>
