@@ -1,4 +1,4 @@
-"""Воспроизводимый конвейер обнаружения сбоев по телеметрии."""
+"""Обучение и проверка прогноза оттока абонентов на 30 дней."""
 import argparse
 import fcntl
 import hashlib
@@ -10,158 +10,126 @@ from pathlib import Path
 import platform
 import tempfile
 import time
-import zipfile
 
 import joblib
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score,
-                             precision_score, recall_score, roc_auc_score)
+                             precision_recall_curve, precision_score, recall_score, roc_auc_score)
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 from threadpoolctl import threadpool_limits
 
-LOGGER = logging.getLogger("telemetry")
-FILES = ["model.joblib", "features.json", "metrics.json", "thresholds.csv", "workload.csv", "data_profile.json"]
+from prepare_data import NUMERIC_FEATURES, FORBIDDEN, sha256
+
+LOGGER = logging.getLogger("churn")
+FILES = ["model.joblib", "models/logistic_regression.joblib", "models/hist_gradient_boosting.joblib",
+         "features.json", "metrics.json", "model_comparison.csv", "predictions.parquet",
+         "data_profile.json", "monitoring.json"]
+REPORT_FILES = ["report.md", "eda_summary.csv", "class_balance.png", "activity_ratio.png",
+                "model_comparison.png", "top100_test.csv", "model_comparison.csv", "metrics.json", "data_profile.json"]
 
 
-def digest(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+class QualityGateError(ValueError):
+    pass
 
 
 def atomic_write(path, writer):
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
     os.close(fd)
     try:
-        writer(Path(name))
-        os.replace(name, path)
+        writer(Path(temporary))
+        os.replace(temporary, path)
     finally:
-        Path(name).unlink(missing_ok=True)
+        Path(temporary).unlink(missing_ok=True)
 
 
 def write_json(path, value):
-    atomic_write(path, lambda p: p.write_text(
-        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"))
+    atomic_write(path, lambda p: p.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8"))
 
 
-def load_data(archive_path):
-    """Читает подготовленный Parquet или исходную телеметрию из ZIP."""
-    if Path(archive_path).suffix == ".parquet":
-        table = pq.read_table(archive_path)
-        metadata = table.schema.metadata or {}
-        if b"telemetry_profile" not in metadata:
-            raise ValueError("В Parquet нет профиля данных; используйте prepare_data.py")
-        profile = json.loads(metadata[b"telemetry_profile"])
-        frame = table.to_pandas()
-        required = {"ts", "node_id", "failure"}
-        if required - set(frame.columns) or not frame["failure"].isin([0, 1]).all():
-            raise ValueError("Некорректная схема или метка в Parquet")
-        frame["ts"] = pd.to_datetime(frame["ts"], errors="raise")
-        if frame[list(required)].isna().any().any():
-            raise ValueError("Пропуски в ts/node_id/failure")
-        if profile["rows"] != len(frame) or profile["source_nodes"] <= 0:
-            raise ValueError("Профиль Parquet не соответствует данным")
-        if {"level", "message"} & set(frame.columns):
-            raise ValueError("В подготовленных данных не должно быть level/message")
-        LOGGER.info("Признаки из Parquet: %s", profile)
-        return frame, profile
-    with zipfile.ZipFile(archive_path) as archive:
-        names = sorted(n for n in archive.namelist() if n.startswith("out/raw/telemetry/") and n.endswith("/telemetry.jsonl"))
-        late = sorted(n for n in archive.namelist() if n.startswith("out/late_delivery/telemetry/") and n.endswith("/telemetry.jsonl"))
-        if not names:
-            raise ValueError("В архиве нет out/raw/telemetry/*/telemetry.jsonl")
-        frames = []
-        for name in names + late:
-            with archive.open(name) as stream:
-                frames.append(pd.read_json(stream, lines=True))
-        dictionaries = sorted(n for n in archive.namelist() if n.startswith("out/raw/dictionaries/nodes_snapshot_") and n.endswith(".csv"))
-        if not dictionaries:
-            raise ValueError("Не найден справочник узлов для пересчёта нагрузки")
-        with archive.open(dictionaries[0]) as stream:
-            nodes = pd.read_csv(stream, usecols=["node_id"])["node_id"].nunique()
-    frame = pd.concat(frames, ignore_index=True)
-    required = {"ts", "node_id", "level", "load_pct", "active_sessions", "error_rate", "latency_ms", "temperature_c"}
+def load_data(path):
+    table = pq.read_table(path)
+    metadata = table.schema.metadata or {}
+    if b"churn_profile" not in metadata:
+        raise QualityGateError("Нет профиля оттока; выполните prepare_data.py")
+    profile = json.loads(metadata[b"churn_profile"])
+    frame = table.to_pandas()
+    required = {"subscriber_key", "churn_30d", "as_of", "region_id"} | set(NUMERIC_FEATURES)
     if required - set(frame.columns):
-        raise ValueError(f"Отсутствуют колонки: {required - set(frame.columns)}")
-    frame["ts"] = pd.to_datetime(frame["ts"], errors="raise")
-    if frame[["ts", "node_id", "level"]].isna().any().any():
-        raise ValueError("Пропуски в ts/node_id/level")
-    levels = frame["level"].str.upper()
-    if not levels.isin(["INFO", "WARN", "ERROR"]).all():
-        raise ValueError("Неизвестный уровень телеметрии")
-    frame["failure"] = levels.eq("ERROR").astype("int8")
-    frame["hour"] = frame["ts"].dt.hour
-    frame["dayofweek"] = frame["ts"].dt.dayofweek
-    profile = {"rows": len(frame), "files": len(names) + len(late), "late_files": len(late),
-               "source_nodes": int(nodes), "days": int(frame["ts"].dt.normalize().nunique()),
-               "failures": int(frame["failure"].sum()),
-               "failure_days": sorted(frame.loc[frame.failure.eq(1), "ts"].dt.strftime("%Y-%m-%d").unique().tolist()),
-               "literal_lowercase_errors": int(frame["level"].eq("error").sum())}
-    LOGGER.info("Данные: %s", profile)
+        raise QualityGateError(f"Не хватает колонок: {sorted(required - set(frame.columns))}")
+    if frame.subscriber_key.isna().any() or frame.subscriber_key.duplicated().any():
+        raise QualityGateError("subscriber_key должен быть заполнен и уникален")
+    if not frame.churn_30d.isin([0, 1]).all() or frame.churn_30d.nunique() != 2:
+        raise QualityGateError("В метке должны быть оба класса 0 и 1")
+    if len(frame) != profile["rows"] or int(frame.churn_30d.sum()) != profile["positives"]:
+        raise QualityGateError("Профиль не соответствует данным")
+    as_of = pd.Timestamp(profile["as_of"])
+    if profile["horizon_days"] != 30 or not pd.to_datetime(frame.as_of).eq(as_of).all():
+        raise QualityGateError("Некорректная дата или горизонт прогноза")
+    for key in ["max_event_ts", "max_ingest_ts", "max_ticket_ts"]:
+        if profile.get(key) and pd.Timestamp(profile[key]) >= as_of:
+            raise QualityGateError("В признаки попала информация после отсечки")
+    if {"status", "retention_contact", "churn_day_index", "churned"} & set(frame.columns):
+        raise QualityGateError("В данных есть поля с утечкой")
+    LOGGER.info("Данные: %d абонентов, %d будущих уходов, отсечка %s", len(frame), frame.churn_30d.sum(), as_of.date())
     return frame, profile
 
 
-def preprocess(frame, config):
-    features = config["features"]
-    allowed = {"load_pct", "active_sessions", "error_rate", "latency_ms", "temperature_c", "hour", "dayofweek"}
-    if not features or len(features) != len(set(features)) or set(features) - allowed:
-        raise ValueError("Некорректный список признаков; level/message/ts/node_id запрещены")
-    test, val = config["test_size"], config["val_size"]
-    if not (0 < test < 1 and 0 < val < 1 and test + val < 1):
-        raise ValueError("Доли validation/test должны быть положительны, сумма < 1")
-    X = frame[features].apply(pd.to_numeric, errors="raise").astype("float32")
-    if np.isinf(X.to_numpy()).any():
-        raise ValueError("Бесконечные значения в признаках")
-    y = frame["failure"]
-    # Записи одного узла могут попасть в разные части; для эксплуатации нужен group split.
-    idx_train_val, idx_test = train_test_split(np.arange(len(frame)), test_size=test, stratify=y, random_state=config["random_state"])
-    idx_train, idx_val = train_test_split(idx_train_val, test_size=val / (1 - test), stratify=y.iloc[idx_train_val], random_state=config["random_state"])
-    splits = {name: (X.iloc[idx], y.iloc[idx], idx) for name, idx in [("train", idx_train), ("validation", idx_val), ("test", idx_test)]}
-    for name, (_, labels, _) in splits.items():
+def preprocess(frame, config, quality):
+    X = frame[NUMERIC_FEATURES].apply(pd.to_numeric, errors="raise").astype("float32")
+    if np.isinf(X.to_numpy()).any() or (X < 0).any().any():
+        raise QualityGateError("Признаки должны быть неотрицательны и конечны")
+    if X.isna().mean().max() > quality["max_missing_fraction"]:
+        raise QualityGateError("Превышен порог пропусков в признаках")
+    test_size, val_size = config["test_size"], config["val_size"]
+    if not (0 < test_size < 1 and 0 < val_size < 1 and test_size + val_size < 1):
+        raise QualityGateError("Некорректные доли разбиения")
+    y = frame.churn_30d
+    train_val, test = train_test_split(np.arange(len(frame)), test_size=test_size, stratify=y, random_state=config["random_state"])
+    train, val = train_test_split(train_val, test_size=val_size / (1 - test_size), stratify=y.iloc[train_val], random_state=config["random_state"])
+    splits = {name: (X.iloc[idx], y.iloc[idx], idx) for name, idx in [("train", train), ("validation", val), ("test", test)]}
+    for name, (_, labels, idx) in splits.items():
         if labels.nunique() != 2:
-            raise ValueError(f"В {name} должны присутствовать оба класса")
-        LOGGER.info("%s: %d строк, %d сбоев", name, len(labels), labels.sum())
+            raise QualityGateError(f"В {name} отсутствует один из классов")
+        LOGGER.info("%s: %d абонентов, %d уходов", name, len(idx), labels.sum())
     return splits
 
 
-def train_model(X_train, y_train, params):
-    model = make_pipeline(SimpleImputer(strategy="median", keep_empty_features=True),
-                          StandardScaler(), LogisticRegression(**params))
-    start = time.perf_counter()
+def train_model(X_train, y_train, name, params):
+    steps = [SimpleImputer(strategy="median", keep_empty_features=True),
+             FunctionTransformer(np.log1p, feature_names_out="one-to-one")]
+    if name == "logistic_regression":
+        steps += [StandardScaler(), LogisticRegression(**params)]
+    elif name == "hist_gradient_boosting":
+        steps += [HistGradientBoostingClassifier(**params)]
+    else:
+        raise ValueError(f"Неизвестная модель: {name}")
+    model = make_pipeline(*steps)
+    started = time.perf_counter()
     with threadpool_limits(limits=1):
         model.fit(X_train, y_train)
-    LOGGER.info("Обучение завершено за %.3f с", time.perf_counter() - start)
-    if np.max(model[-1].n_iter_) >= params["max_iter"]:
-        raise RuntimeError("Логистическая регрессия не сошлась")
-    return model
+    elapsed = time.perf_counter() - started
+    LOGGER.info("%s: обучение %.2f с", name, elapsed)
+    if name == "logistic_regression" and model[-1].n_iter_.max() >= params["max_iter"]:
+        raise QualityGateError("Логистическая регрессия не сошлась")
+    return model, elapsed
 
 
-def workload(frame, indices, labels, pred, source_nodes, config):
-    part = frame.iloc[indices][["ts"]].copy()
-    truth = np.asarray(labels)
-    part["alerts"] = pred
-    part["false_alerts"] = pred * (1 - truth)
-    part["missed"] = (1 - pred) * truth
-    part["day"] = part.ts.dt.strftime("%Y-%m-%d")
-    population = frame.ts.dt.strftime("%Y-%m-%d").value_counts()
-    daily = part.groupby("day").agg(sample_rows=("alerts", "size"), alerts=("alerts", "sum"), false_alerts=("false_alerts", "sum"), missed=("missed", "sum"))
-    if len(daily) != len(population):
-        raise ValueError("Выборка не покрывает все сутки")
-    scale = population.reindex(daily.index) / daily.sample_rows * config["fleet_nodes"] / source_nodes
-    for col in ["alerts", "false_alerts", "missed"]:
-        daily[col] = daily[col] * scale
-    daily["alerts_per_engineer_shift_average"] = daily.alerts / config["shifts_per_day"] / config["engineers_per_shift"]
-    budget = config["alert_budget_per_engineer_shift"]
-    daily["within_daily_budget"] = daily.alerts <= budget * config["shifts_per_day"] * config["engineers_per_shift"]
-    return daily.reset_index()
+def best_threshold(labels, probability):
+    precision, recall, thresholds = precision_recall_curve(labels, probability)
+    f1 = 2 * precision[:-1] * recall[:-1] / np.maximum(precision[:-1] + recall[:-1], 1e-12)
+    return float(thresholds[np.flatnonzero(f1 == f1.max())[-1]])
 
 
 def score(labels, probability, threshold):
@@ -175,111 +143,211 @@ def score(labels, probability, threshold):
             "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)}
 
 
-def evaluate(model, splits, frame, profile, config):
-    cfg = config["monitoring"]
-    if any(cfg[k] <= 0 for k in ["fleet_nodes", "engineers_per_shift", "shifts_per_day", "alert_budget_per_engineer_shift"]):
-        raise ValueError("Параметры смены должны быть положительными")
-    if not cfg["thresholds"] or any(not 0 < t <= 1 for t in cfg["thresholds"]):
-        raise ValueError("Пороги должны лежать в (0, 1]")
-    X_val, y_val, idx_val = splits["validation"]
+def check_model_quality(validation, prevalence, quality):
+    if validation["roc_auc"] < quality["min_validation_roc_auc"]:
+        raise QualityGateError("Quality gate: validation ROC-AUC ниже порога")
+    if validation["pr_auc"] < prevalence * quality["min_pr_auc_over_prevalence"]:
+        raise QualityGateError("Quality gate: PR-AUC недостаточно выше доли оттока")
+
+
+def evaluate(models, splits, frame, profile, config, fit_times):
+    X_val, y_val, _ = splits["validation"]
+    results = {}
     with threadpool_limits(limits=1):
-        probability = model.predict_proba(X_val)[:, 1]
-    rows = []
-    for threshold in sorted(set(cfg["thresholds"])):
-        values = score(y_val, probability, threshold)
-        daily = workload(frame, idx_val, y_val, (probability >= threshold).astype(int), profile["source_nodes"], cfg)
-        rows.append({"threshold": threshold, **values,
-                     "cost": values["fp"] * cfg["cost_fp"] + values["fn"] * cfg["cost_fn"],
-                     "peak_alerts_day": float(daily.alerts.max()), "budget_ok": bool(daily.within_daily_budget.all())})
-    table = pd.DataFrame(rows)
-    recall_ok = table[table.recall >= cfg["recall_target"]]
-    feasible = recall_ok[recall_ok.budget_ok]
-    candidates = feasible if len(feasible) else recall_ok if len(recall_ok) else table
-    selected = candidates.sort_values(["cost", "threshold"], ascending=[True, False]).iloc[0]
-    threshold = float(selected.threshold)
-    metrics = {"model": "LogisticRegression", "threshold": threshold,
-               "validation": score(y_val, probability, threshold),
-               "validation_constraints_feasible": bool(len(feasible)),
+        for name, model in models.items():
+            p = model.predict_proba(X_val)[:, 1]
+            threshold = best_threshold(y_val, p)
+            results[name] = {"threshold": threshold, "validation": score(y_val, p, threshold)}
+        baseline = "logistic_regression"
+        boosted = "hist_gradient_boosting"
+        selected = boosted if results[boosted]["validation"]["pr_auc"] > results[baseline]["validation"]["pr_auc"] + 0.001 else baseline
+        check_model_quality(results[selected]["validation"], float(y_val.mean()), config["quality"])
+        X_test, y_test, idx_test = splits["test"]
+        for name, model in models.items():
+            results[name]["test"] = score(y_test, model.predict_proba(X_test)[:, 1], results[name]["threshold"])
+        probability = models[selected].predict_proba(frame[NUMERIC_FEATURES].astype("float32"))[:, 1]
+    predictions = frame[["subscriber_key", "region_id", "as_of", "churn_30d"]].copy()
+    predictions["split"] = "train"
+    for name, (_, _, idx) in splits.items(): predictions.loc[idx, "split"] = name
+    predictions["churn_probability"] = probability
+    predictions["predicted_churn"] = (probability >= results[selected]["threshold"]).astype(int)
+    predictions["horizon_end_exclusive"] = profile["horizon_end_exclusive"]
+    top = predictions[predictions.split.eq("test")].sort_values(["churn_probability", "subscriber_key"], ascending=[False, True]).head(config["monitoring"]["top_clients"])
+    top_metrics = {"clients": len(top), "actual_churn": int(top.churn_30d.sum()),
+                   "precision": float(top.churn_30d.mean()), "recall": float(top.churn_30d.sum() / y_test.sum())}
+    metrics = {"task": "churn_30d", "as_of": profile["as_of"], "horizon_days": 30,
+               "horizon_end_exclusive": profile["horizon_end_exclusive"], "selected_model": selected,
+               "threshold": results[selected]["threshold"], "validation": results[selected]["validation"],
+               "test": results[selected]["test"], "quality_gate_passed": True,
+               "test_prevalence": float(y_test.mean()), "top100_test": top_metrics,
                "split_rows": {k: len(v[1]) for k, v in splits.items()}}
-    X_test, y_test, idx_test = splits["test"]
-    with threadpool_limits(limits=1):
-        test_probability = model.predict_proba(X_test)[:, 1]
-    metrics["test"] = score(y_test, test_probability, threshold)
-    daily = workload(frame, idx_test, y_test, (test_probability >= threshold).astype(int), profile["source_nodes"], cfg)
-    metrics["workload"] = {"fleet_nodes": cfg["fleet_nodes"], "mean_alerts_day": float(daily.alerts.mean()),
-                           "mean_false_alerts_day": float(daily.false_alerts.mean()),
-                           "peak_alerts_day": float(daily.alerts.max()),
-                           "peak_day_mean_alerts_per_engineer_shift": float(daily.alerts_per_engineer_shift_average.max()),
-                           "budget_per_engineer_shift": cfg["alert_budget_per_engineer_shift"],
-                           "daily_budget_ok": bool(daily.within_daily_budget.all())}
-    LOGGER.info("Порог %.3f, test=%s, нагрузка=%s", threshold, metrics["test"], metrics["workload"])
-    return metrics, table, daily
+    comparison = pd.DataFrame([{"model": name, "validation_pr_auc": values["validation"]["pr_auc"],
+                                **values["test"], "threshold": values["threshold"], "fit_seconds": fit_times[name]}
+                               for name, values in results.items()])
+    return metrics, comparison, predictions, top
 
 
-def save_artifacts(model, features, metrics, table, daily, profile, output, fingerprint, provenance):
-    atomic_write(output / "model.joblib", lambda p: joblib.dump(model, p))
-    write_json(output / "features.json", features)
-    write_json(output / "metrics.json", metrics)
-    write_json(output / "data_profile.json", profile)
-    atomic_write(output / "thresholds.csv", lambda p: table.to_csv(p, index=False))
-    atomic_write(output / "workload.csv", lambda p: daily.to_csv(p, index=False))
-    write_json(output / "manifest.json", {"fingerprint": fingerprint, "provenance": provenance,
-                                        "checksums": {name: digest(output / name) for name in FILES}})
-    LOGGER.info("Сохранены артефакты: %s", output)
+def psi(reference, current):
+    cutpoints = np.unique(np.quantile(reference, np.linspace(0, 1, 11)))[1:-1]
+    edges = np.r_[-np.inf, cutpoints, np.inf]
+    first = np.maximum(np.histogram(reference, bins=edges)[0] / len(reference), 1e-6)
+    second = np.maximum(np.histogram(current, bins=edges)[0] / len(current), 1e-6)
+    return float(np.sum((second - first) * np.log(second / first)))
 
 
-def run_pipeline(config_path, data_path=None, output_path=None, force=False):
+def build_reports(frame, profile, splits, metrics, comparison, top, reports):
+    reports.mkdir(parents=True, exist_ok=True)
+    train = frame.iloc[splits["train"][2]]
+    summary = train.groupby("churn_30d")[NUMERIC_FEATURES].mean().T
+    summary.columns = ["stayed_mean", "churned_mean"]
+    summary.to_csv(reports / "eda_summary.csv", index_label="feature")
+    plt.rcParams.update({"font.size": 11})
+    fig, axis = plt.subplots(figsize=(7, 4))
+    counts = frame.churn_30d.value_counts().reindex([0, 1])
+    axis.bar(["Остались", "Ушли за 30 дней"], counts, color=["#7800ff", "#ff4f12"])
+    axis.set_ylabel("Абоненты")
+    axis.set_title(f"Доля оттока: {profile['prevalence']:.2%}")
+    fig.tight_layout(); fig.savefig(reports / "class_balance.png", dpi=160); plt.close(fig)
+    fig, axis = plt.subplots(figsize=(7, 4))
+    groups = [train.loc[train.churn_30d.eq(label), "activity_ratio"].clip(upper=4) for label in [0, 1]]
+    axis.boxplot(groups, tick_labels=["Остались", "Будущий отток"], showfliers=False)
+    axis.set_ylabel("Активность последних 30 дней / предыдущих 30 дней")
+    axis.set_title("EDA только на train; значения для рисунка ограничены 4")
+    fig.tight_layout(); fig.savefig(reports / "activity_ratio.png", dpi=160); plt.close(fig)
+    fig, axis = plt.subplots(figsize=(7, 4))
+    axis.bar(["Логистическая регрессия", "Градиентный бустинг"], comparison.pr_auc, color=["#7800ff", "#ff4f12"])
+    axis.axhline(metrics["test_prevalence"], color="gray", linestyle="--", label="Доля оттока")
+    axis.set_ylabel("PR-AUC (average precision), test"); axis.legend()
+    fig.tight_layout(); fig.savefig(reports / "model_comparison.png", dpi=160); plt.close(fig)
+    comparison.to_csv(reports / "model_comparison.csv", index=False)
+    write_json(reports / "metrics.json", metrics)
+    write_json(reports / "data_profile.json", profile)
+    top.to_csv(reports / "top100_test.csv", index=False)
+    rows = comparison.round(5).to_csv(index=False)
+    text = f'''# Прогноз оттока на 30 дней
+
+Я считаю признаки до {profile['as_of']}. Метка — уход в интервале
+[{profile['as_of']}, {profile['horizon_end_exclusive']}). Уже ушедшие до отсечки исключены.
+Источник — синтетические CDR и обращения в поддержку. Истинная дата ухода нужна
+только для когорты и метки, в признаки она не входит.
+
+## Данные и EDA
+
+В выборке {profile['rows']:,} абонентов, будущих уходов {profile['positives']:,}
+({profile['prevalence']:.2%}). До отсечки уже ушли {profile['excluded_early_churn']:,}.
+CDR: {profile['cdr_files']} файлов, включая {profile['late_files']} late_delivery.
+Удалено {profile['duplicate_cdr_rows']:,} дубликатов CDR и {profile['removed_rows']:,}
+повреждённых или недоступных к отсечке строк. Признаки есть и у абонентов без событий.
+Последнее событие: {profile['max_event_ts']}, последнее поступление: {profile['max_ingest_ts']}.
+Поля status, retention_contact, тексты и исходы обращений исключены.
+
+![Баланс классов](class_balance.png)
+
+![Изменение активности на train](activity_ratio.png)
+
+Средние признаки по классам на train: [eda_summary.csv](eda_summary.csv).
+Рисунки описывают данные, но не доказывают причинную связь с оттоком.
+
+## Сравнение двух подходов
+
+```csv
+{rows}```
+
+![PR-AUC моделей](model_comparison.png)
+
+Модель выбрана по validation PR-AUC до расчёта тестовых метрик: {metrics['selected_model']}.
+Если выигрыш бустинга на validation не больше 0.001, я оставляю регрессию.
+Тюнинг не выполнялся. В таблице приведено время обучения каждой модели.
+Порог {metrics['threshold']:.5f} максимизирует F1 на validation.
+На test ROC-AUC={metrics['test']['roc_auc']:.4f}, PR-AUC={metrics['test']['pr_auc']:.4f},
+F1={metrics['test']['f1']:.4f}, Recall={metrics['test']['recall']:.4f}.
+
+## Список для проверки колл-центром
+
+В топ-{len(top)} на test реально ушли {metrics['top100_test']['actual_churn']} клиентов.
+Precision@100={metrics['top100_test']['precision']:.2%}, Recall@100={metrics['top100_test']['recall']:.2%}.
+Это ретроспективная проверка на клиентах, не участвовавших в обучении.
+Список: [top100_test.csv](top100_test.csv). Он не доказывает эффект удержания:
+для этого нужно сравнение с контрольной группой.
+
+## Надёжность и ограничения
+
+Одна строка соответствует одному абоненту, train/validation/test не пересекаются
+по subscriber_key. Период прогнозирования один: проверка на следующем времени
+ещё нужна. Данные синтетические. Оценка не означает готовность к промышленному
+применению. Quality gates останавливают расчёт при неверной схеме, метке,
+пересечении даты отсечки, недопустимых значениях или низком качестве validation.
+'''
+    (reports / "report.md").write_text(text, encoding="utf-8")
+
+
+def run_pipeline(config_path, data_path=None, output_path=None, force=False, reports_path=None):
+    started = time.perf_counter()
     config_path = Path(config_path).resolve()
-    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config = json.loads(config_path.read_text())
     base = config_path.parent
-    archive = Path(data_path).resolve() if data_path else (base / config["data"]["archive_path"]).resolve()
-    output = Path(output_path).resolve() if output_path else (base / config["artifacts"]["directory"]).resolve()
+    source = Path(data_path).resolve() if data_path else base / config["data"]["features_path"]
+    output = Path(output_path).resolve() if output_path else base / config["artifacts"]["directory"]
+    reports = Path(reports_path).resolve() if reports_path else base / "reports"
     output.mkdir(parents=True, exist_ok=True)
-    log_config = config["logging"]
-    handlers = [logging.StreamHandler(), logging.FileHandler(output / log_config["file"], mode="w", encoding="utf-8")]
-    LOGGER.setLevel(log_config["level"])
-    for handler in LOGGER.handlers[:]:
-        handler.close()
-        LOGGER.removeHandler(handler)
-    for handler in handlers:
-        handler.setFormatter(logging.Formatter(log_config["format"]))
-        LOGGER.addHandler(handler)
     with (output / ".pipeline.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        for handler in LOGGER.handlers[:]: handler.close(); LOGGER.removeHandler(handler)
+        for handler in [logging.StreamHandler(), logging.FileHandler(output / config["logging"]["file"], mode="w", encoding="utf-8")]:
+            handler.setFormatter(logging.Formatter(config["logging"]["format"])); LOGGER.addHandler(handler)
+        LOGGER.setLevel(config["logging"]["level"])
         try:
-            versions = {p: importlib.metadata.version(p) for p in ["numpy", "pandas", "scipy", "scikit-learn", "joblib", "threadpoolctl", "pyarrow"]}
+            versions = {name: importlib.metadata.version(name) for name in ["numpy", "pandas", "scikit-learn", "joblib", "pyarrow", "matplotlib"]}
             versions["python"] = platform.python_version()
-            semantic_config = {k: v for k, v in config.items() if k not in {"data", "artifacts", "logging"}}
-            provenance = {"archive_sha256": digest(archive), "code_sha256": digest(__file__), "config": semantic_config, "versions": versions}
+            provenance = {"data_sha256": sha256(source), "code_sha256": sha256(__file__),
+                          "prepare_code_sha256": sha256(base / "prepare_data.py"), "config": config, "versions": versions}
             fingerprint = hashlib.sha256(json.dumps(provenance, sort_keys=True).encode()).hexdigest()
             manifest_path = output / "manifest.json"
-            if not force and manifest_path.exists():
-                try:
-                    manifest = json.loads(manifest_path.read_text())
-                    valid = manifest["fingerprint"] == fingerprint and all(
-                        (output / n).is_file() and digest(output / n) == manifest["checksums"][n] for n in FILES)
-                except (ValueError, KeyError, OSError):
-                    valid = False
+            if manifest_path.exists() and not force:
+                manifest = json.loads(manifest_path.read_text())
+                valid = manifest.get("fingerprint") == fingerprint
+                valid &= all((output / name).is_file() and sha256(output / name) == manifest.get("checksums", {}).get(name) for name in FILES)
+                valid &= all((reports / name).is_file() and sha256(reports / name) == manifest.get("reports", {}).get(name) for name in REPORT_FILES)
                 if valid:
                     LOGGER.info("CACHE HIT: данные, код, конфигурация и артефакты не изменились")
                     return json.loads((output / "metrics.json").read_text())
-            LOGGER.info("Запуск конвейера; fingerprint=%s", fingerprint)
-            frame, profile = load_data(archive)
-            splits = preprocess(frame, config["preprocessing"])
-            model = train_model(*splits["train"][:2], config["model"])
-            metrics, table, daily = evaluate(model, splits, frame, profile, config)
-            save_artifacts(model, config["preprocessing"]["features"], metrics, table, daily, profile, output, fingerprint, provenance)
+            LOGGER.info("Запуск прогноза оттока: %s", fingerprint)
+            frame, profile = load_data(source)
+            splits = preprocess(frame, config["preprocessing"], config["quality"])
+            models, fit_times = {}, {}
+            for name, params in config["models"].items():
+                models[name], fit_times[name] = train_model(*splits["train"][:2], name, params)
+            metrics, comparison, predictions, top = evaluate(models, splits, frame, profile, config, fit_times)
+            build_reports(frame, profile, splits, metrics, comparison, top, reports)
+            drifts = {name: psi(splits["train"][0][name].fillna(0), splits["test"][0][name].fillna(0)) for name in NUMERIC_FEATURES}
+            monitoring = {"runtime_sec": time.perf_counter() - started, "max_psi_train_test": max(drifts.values()),
+                          "psi_by_feature": drifts, "missing_fraction": float(frame[NUMERIC_FEATURES].isna().mean().max()),
+                          "validation_pr_auc": metrics["validation"]["pr_auc"], "errors": 0,
+                          "note": "PSI train/test одного среза; временной дрейф не измерен", "alerts": []}
+            if monitoring["runtime_sec"] > config["monitoring"]["max_runtime_sec"]: monitoring["alerts"].append("Превышено время расчёта")
+            if monitoring["max_psi_train_test"] > config["monitoring"]["max_psi"]: monitoring["alerts"].append("PSI выше порога")
+            for name, model in models.items(): atomic_write(output / f"models/{name}.joblib", lambda p, m=model: joblib.dump(m, p))
+            atomic_write(output / "model.joblib", lambda p: joblib.dump(models[metrics["selected_model"]], p))
+            atomic_write(output / "predictions.parquet", lambda p: predictions.to_parquet(p, index=False))
+            atomic_write(output / "model_comparison.csv", lambda p: comparison.to_csv(p, index=False))
+            for name, value in [("metrics.json", metrics), ("features.json", NUMERIC_FEATURES), ("data_profile.json", profile), ("monitoring.json", monitoring)]:
+                write_json(output / name, value)
+            write_json(manifest_path, {"fingerprint": fingerprint, "provenance": provenance,
+                                      "checksums": {n: sha256(output / n) for n in FILES},
+                                      "reports": {n: sha256(reports / n) for n in REPORT_FILES}})
+            LOGGER.info("Готово: %s; test=%s; top100=%s", metrics["selected_model"], metrics["test"], metrics["top100_test"])
             return metrics
         except Exception:
-            LOGGER.exception("Конвейер завершился с ошибкой")
+            LOGGER.exception("Конвейер остановлен")
             raise
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(Path(__file__).with_name("config.json")))
-    parser.add_argument("--data", help="Путь к features.parquet или out.zip; перекрывает конфиг")
-    parser.add_argument("--output", help="Каталог артефактов; перекрывает конфиг")
-    parser.add_argument("--force", action="store_true", help="Пересчитать даже при валидном кэше")
+    parser.add_argument("--data")
+    parser.add_argument("--output")
+    parser.add_argument("--reports")
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run_pipeline(args.config, args.data, args.output, args.force), ensure_ascii=False, indent=2))
+    print(json.dumps(run_pipeline(args.config, args.data, args.output, args.force, args.reports), ensure_ascii=False, indent=2))

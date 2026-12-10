@@ -1,0 +1,140 @@
+{
+  "checked_at": "2026-12-11T01:15:51+03:00",
+  "base_git_commit": "2e70034e5363924982f4447ca5697c5722cee624",
+  "pipeline_fingerprint": "d45cb5afa17237d4aad271d2017cbe6daa57beb77facc4588fe40dc1e3670f11",
+  "source_sha256": {
+    "pipeline.py": "c07118aebdd878f9dae3e54a8c855827d2f0d32bc37c32d804d72fe26ebdef3b",
+    "prepare_data.py": "bfe55c5ae5dea23fa2f105b51b5ed47c96f56b40a559a49cc330c0821cf83bf8",
+    "predict.py": "57935cdb0c8f5f82cd8aaa3de47ef27767f3916df17b3d009182983a605f1287",
+    "run_stack.py": "9df5cdc936e7b163e583d61017d3110bd2bd3e9806a12c16e7917795404779c9",
+    "config.json": "44ffd6fcfb792efbcf65eb7a4848febbf4f0c7ede7726fce495201264dc75974"
+  },
+  "dvc": {
+    "command": "dvc status --cloud artifacts/forecast.parquet.dvc artifacts/model.joblib.dvc artifacts/models.dvc artifacts/predictions.parquet.dvc data/features.parquet.dvc data/scoring_features.parquet.dvc data/telemetry_features.parquet.dvc --json",
+    "exit_code": 0,
+    "result": {},
+    "objects": {
+      "artifacts/forecast.parquet.dvc": [
+        {
+          "md5": "64837959e6a00ef467ef675d19efa908",
+          "size": 3965013,
+          "hash": "md5",
+          "path": "forecast.parquet"
+        }
+      ],
+      "artifacts/model.joblib.dvc": [
+        {
+          "md5": "086d7c1ee6637f17a28a425b3dc9030d",
+          "size": 215870,
+          "hash": "md5",
+          "path": "model.joblib"
+        }
+      ],
+      "artifacts/models.dvc": [
+        {
+          "md5": "1da384249abbd8bf5ceecd78dae9df01.dir",
+          "size": 219036,
+          "nfiles": 2,
+          "hash": "md5",
+          "path": "models"
+        }
+      ],
+      "artifacts/predictions.parquet.dvc": [
+        {
+          "md5": "93bcdda229e2c161378e1baa1e220205",
+          "size": 3002786,
+          "hash": "md5",
+          "path": "predictions.parquet"
+        }
+      ],
+      "data/features.parquet.dvc": [
+        {
+          "md5": "cd79d1c7f7c781c43e823202e0147445",
+          "size": 5566068,
+          "hash": "md5",
+          "path": "features.parquet"
+        }
+      ],
+      "data/scoring_features.parquet.dvc": [
+        {
+          "md5": "d205ce6ddb816fad5ab02cb9d15c70ae",
+          "size": 5239897,
+          "hash": "md5",
+          "path": "scoring_features.parquet"
+        }
+      ],
+      "data/telemetry_features.parquet.dvc": [
+        {
+          "md5": "5a27db9723d86b753d73238047d22e3f",
+          "size": 32150546,
+          "hash": "md5",
+          "path": "telemetry_features.parquet"
+        }
+      ]
+    }
+  },
+  "pytest": {
+    "command": "python -m pytest -q",
+    "passed": 10,
+    "failed": 0
+  },
+  "compose": {
+    "build_and_run_exit_code": 0,
+    "cache_run_exit_code": 0,
+    "cache_hit": true,
+    "database_runs_after_repeat": 1,
+    "prediction_rows": {
+      "train": 112759,
+      "validation": 37587,
+      "test": 37587,
+      "forecast": 178344
+    }
+  },
+  "grafana_panels": [
+    {
+      "panel": "ROC-AUC на test",
+      "status": 200,
+      "rows": 1
+    },
+    {
+      "panel": "PR-AUC на test",
+      "status": 200,
+      "rows": 1
+    },
+    {
+      "panel": "F1 на test",
+      "status": 200,
+      "rows": 1
+    },
+    {
+      "panel": "Recall на test",
+      "status": 200,
+      "rows": 1
+    },
+    {
+      "panel": "Сравнение моделей на отложенных клиентах",
+      "status": 200,
+      "rows": 2
+    },
+    {
+      "panel": "Топ-100: прогноз от 30.12.2025 на следующие 30 дней",
+      "status": 200,
+      "rows": 100
+    },
+    {
+      "panel": "Средний риск по регионам: новый прогноз",
+      "status": 200,
+      "rows": 12
+    }
+  ],
+  "presentation": {
+    "slides": 6,
+    "code_caption": "Фрагмент train_model из pipeline.py",
+    "formats": [
+      "PPTX",
+      "PDF",
+      "HTML"
+    ]
+  },
+  "note": "Проверка относится к перечисленным контрольным суммам. При новых данных или коде её нужно повторить."
+}

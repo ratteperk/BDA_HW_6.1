@@ -1,114 +1,133 @@
 import json
 from pathlib import Path
-import zipfile
 
 import joblib
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+import psycopg
 
-from pipeline import FILES, digest, load_data, preprocess, run_pipeline, workload
-from prepare_data import prepare_data
+from pipeline import (FILES, QualityGateError, check_model_quality, load_data,
+                      preprocess, run_pipeline, sha256)
+from predict import predict
+from prepare_data import NUMERIC_FEATURES, label_cohort, parse_dates
+import run_stack
+
+
+def save_frame(path, frame, profile):
+    table = pa.Table.from_pandas(frame, preserve_index=False)
+    metadata = dict(table.schema.metadata or {})
+    metadata[b'churn_profile'] = json.dumps(profile).encode()
+    pq.write_table(table.replace_schema_metadata(metadata), path)
 
 
 @pytest.fixture
 def project(tmp_path):
     rng = np.random.default_rng(42)
-    archive_path = tmp_path / 'out.zip'
-    with zipfile.ZipFile(archive_path, 'w') as archive:
-        for day in range(1, 7):
-            failure = np.arange(200) % 10 == 0
-            frame = pd.DataFrame({
-                'ts': [f'2025-12-{day:02}T12:00:00'] * 200,
-                'node_id': ['N1'] * 200,
-                'level': np.where(failure, 'ERROR', 'INFO'),
-                'message': np.where(failure, 'failure', 'normal'),
-                'load_pct': rng.uniform(0, 100, 200),
-                'active_sessions': rng.integers(0, 100, 200),
-                'error_rate': np.where(failure, 0.2, 0.001),
-                'latency_ms': np.where(failure, 100., 10.),
-                'temperature_c': rng.normal(38, 2, 200),
-            })
-            layer = 'late_delivery' if day == 6 else 'raw'
-            archive.writestr(f'out/{layer}/telemetry/dt=2025-12-{day:02}/telemetry.jsonl',
-                             frame.to_json(orient='records', lines=True))
-        archive.writestr('out/raw/dictionaries/nodes_snapshot_2025-12-01.csv', 'node_id\nN1\n')
+    count = 1200
+    label = (np.arange(count) % 5 == 0).astype(int)
+    frame = pd.DataFrame({name: rng.uniform(0, 5, count) for name in NUMERIC_FEATURES})
+    frame['quality_tickets'] = rng.poisson(1, count) + 5 * label
+    frame['subscriber_key'] = [f'SUB{i:09}' for i in range(count)]
+    frame['region_id'] = 1
+    frame['churn_30d'] = label
+    frame['as_of'] = pd.Timestamp('2025-11-30')
+    profile = {'as_of': '2025-11-30', 'horizon_days': 30, 'horizon_end_exclusive': '2025-12-30',
+               'lookback_days': 60, 'rows': count, 'positives': int(label.sum()),
+               'prevalence': float(label.mean()), 'max_event_ts': '2025-11-29 12:00:00',
+               'max_ingest_ts': '2025-11-29 13:00:00', 'max_ticket_ts': '2025-11-29 12:00:00',
+               'excluded_early_churn': 10, 'cdr_files': 60, 'late_files': 2,
+               'duplicate_cdr_rows': 2, 'removed_rows': 1}
+    path = tmp_path / 'features.parquet'
+    save_frame(path, frame, profile)
     config = json.loads((Path(__file__).parents[1] / 'config.json').read_text())
-    config['data']['archive_path'] = 'data/features.parquet'
+    config['data']['features_path'] = 'features.parquet'
+    config['models']['hist_gradient_boosting']['max_iter'] = 20
     config_path = tmp_path / 'config.json'
     config_path.write_text(json.dumps(config))
-    features_path = tmp_path / 'data/features.parquet'
-    prepare_data(archive_path, features_path, config_path)
-    return config_path, features_path, tmp_path / 'artifacts'
+    (tmp_path / 'prepare_data.py').write_text('test fixture')
+    return config_path, path, frame, profile
 
 
-def test_preparation_excludes_leaks_and_includes_late_delivery(project):
-    config_path, path, _ = project
-    frame, profile = load_data(path)
-    assert len(frame) == 1200 and profile['late_files'] == 1
-    assert not {'level', 'message'} & set(frame.columns)
-    splits = preprocess(frame, json.loads(config_path.read_text())['preprocessing'])
-    indices = [set(value[2]) for value in splits.values()]
-    assert not (indices[0] & indices[1] or indices[0] & indices[2] or indices[1] & indices[2])
-    assert sum(map(len, indices)) == len(frame)
+def test_exact_30_day_label_and_exclusion_of_early_churn():
+    subs = pd.DataFrame({'subscriber_key': list('abcde'), 'status': ['closed'] * 5})
+    truth = pd.DataFrame({'subscriber_key': list('abcde'), 'churn_day_index': [-1, 59, 60, 89, 90]})
+    result = label_cohort(subs, truth, pd.Timestamp('2025-10-01'), pd.Timestamp('2025-11-30'), 30)
+    assert result.subscriber_key.tolist() == ['a', 'c', 'd', 'e']
+    assert result.churn_30d.tolist() == [0, 1, 1, 0]
+    assert not {'status', 'churn_day_index'} & set(result.columns)
 
 
-def test_model_roundtrip_and_cache(project):
-    config_path, features_path, output = project
-    first = run_pipeline(config_path)
-    files = {name: (digest(output / name), (output / name).stat().st_mtime_ns) for name in FILES}
-    assert run_pipeline(config_path) == first
-    assert files == {name: (digest(output / name), (output / name).stat().st_mtime_ns) for name in FILES}
-    assert 'CACHE HIT' in (output / 'pipeline.log').read_text()
-    model = joblib.load(output / 'model.joblib')
-    frame, _ = load_data(features_path)
+def test_mixed_date_format():
+    actual = parse_dates(pd.Series(['2025-10-02 12:00:00', '02.10.2025 12:00:00', 'broken']))
+    assert actual.iloc[0] == actual.iloc[1] == pd.Timestamp('2025-10-02 12:00:00')
+    assert pd.isna(actual.iloc[2])
+
+
+def test_no_subscriber_overlap(project):
+    config_path, _, frame, _ = project
     config = json.loads(config_path.read_text())
-    splits = preprocess(frame, config['preprocessing'])
-    X_train = splits['train'][0]
-    expected_mean = model[0].transform(X_train).mean(axis=0)
-    np.testing.assert_allclose(model[1].mean_, expected_mean, rtol=1e-5)
-    assert model.predict_proba(splits['test'][0]).shape == (240, 2)
-    assert run_pipeline(config_path, force=True) == first
+    splits = preprocess(frame, config['preprocessing'], config['quality'])
+    keys = [set(frame.subscriber_key.iloc[s[2]]) for s in splits.values()]
+    assert not (keys[0] & keys[1] or keys[0] & keys[2] or keys[1] & keys[2])
+    assert sum(map(len, keys)) == len(frame)
+    assert not {'subscriber_key', 'churn_30d', 'status', 'retention_contact'} & set(splits['train'][0].columns)
 
 
-def test_corruption_and_config_change_invalidate_cache(project):
-    config_path, _, output = project
+@pytest.mark.parametrize('bad', ['future', 'duplicates', 'leakage', 'missing'])
+def test_input_quality_gates_stop_pipeline(project, bad):
+    config_path, path, frame, profile = project
+    if bad == 'future': profile['max_ingest_ts'] = '2025-11-30 00:00:00'
+    if bad == 'duplicates': frame.loc[1, 'subscriber_key'] = frame.loc[0, 'subscriber_key']
+    if bad == 'leakage': frame['retention_contact'] = 1
+    if bad == 'missing': frame = frame.drop(columns=NUMERIC_FEATURES[0])
+    save_frame(path, frame, profile)
+    with pytest.raises(QualityGateError): run_pipeline(config_path)
+    assert not (config_path.parent / 'artifacts/manifest.json').exists()
+
+
+def test_model_gate_rejects_bad_validation():
+    with pytest.raises(QualityGateError):
+        check_model_quality({'roc_auc': 0.5, 'pr_auc': 0.1}, 0.1,
+                            {'min_validation_roc_auc': 0.55, 'min_pr_auc_over_prevalence': 1.1})
+
+
+def test_saved_models_predictions_cache_and_rebuild(project):
+    config_path, _, frame, profile = project
     first = run_pipeline(config_path)
+    output = config_path.parent / 'artifacts'
+    snapshot = {name: (sha256(output / name), (output / name).stat().st_mtime_ns) for name in FILES}
+    assert run_pipeline(config_path) == first
+    assert snapshot == {name: (sha256(output / name), (output / name).stat().st_mtime_ns) for name in FILES}
+    model = joblib.load(output / 'model.joblib')
+    assert model.predict_proba(frame[NUMERIC_FEATURES]).shape == (1200, 2)
+    assert first['top100_test']['clients'] == 100
+    table = pd.read_parquet(output / 'predictions.parquet')
+    assert set(table.split) == {'train', 'validation', 'test'}
+    assert table.subscriber_key.is_unique
+    assert len(pd.read_csv(output / 'model_comparison.csv')) == 2
     (output / 'model.joblib').write_bytes(b'broken')
     assert run_pipeline(config_path) == first
     assert hasattr(joblib.load(output / 'model.joblib'), 'predict_proba')
-    original_id = json.loads((output / 'manifest.json').read_text())['fingerprint']
-    config = json.loads(config_path.read_text())
-    config['model']['C'] = 0.5
-    config_path.write_text(json.dumps(config))
-    run_pipeline(config_path)
-    assert original_id != json.loads((output / 'manifest.json').read_text())['fingerprint']
+    future = frame.drop(columns='churn_30d').copy()
+    future['as_of'] = pd.Timestamp('2025-12-30')
+    info = dict(profile, as_of='2025-12-30', horizon_end_exclusive='2026-01-29')
+    scoring = config_path.parent / 'scoring.parquet'
+    save_frame(scoring, future, info)
+    result = predict(scoring, output, config_path.parent / 'reports', config_path, config_path.parent / 'features.parquet')
+    assert result['clients'] == 1200 and result['labels_available'] is False
+    assert 'churn_30d' not in pd.read_parquet(output / 'forecast.parquet')
 
 
-def test_missing_input_logs_error(project):
-    config_path, path, output = project
-    with pytest.raises(FileNotFoundError):
-        run_pipeline(config_path, data_path=path.parent / 'missing.parquet')
-    assert 'ERROR' in (output / 'pipeline.log').read_text()
-    assert not (output / 'manifest.json').exists()
-
-
-def test_leakage_feature_is_rejected(project):
-    config_path, _, _ = project
-    config = json.loads(config_path.read_text())
-    config['preprocessing']['features'].append('message')
-    config_path.write_text(json.dumps(config))
-    with pytest.raises(ValueError, match='список признаков'):
-        run_pipeline(config_path)
-
-
-def test_workload_counts_all_alerts_and_peak(project):
-    config_path, path, _ = project
-    frame, profile = load_data(path)
-    sample = np.concatenate([np.arange(start, start + 20) for start in range(0, 1200, 200)])
-    labels = frame.failure.iloc[sample]
-    config = json.loads(config_path.read_text())['monitoring']
-    daily = workload(frame, sample, labels, labels.to_numpy(), profile['source_nodes'], config)
-    np.testing.assert_allclose(daily.alerts, 900000.)
-    assert (daily.false_alerts == 0).all()
-    assert not daily.within_daily_budget.any()
+def test_postgres_retries_only_temporary_error(monkeypatch, tmp_path):
+    attempts = []
+    def fake(*args):
+        attempts.append(1)
+        if len(attempts) < 3: raise psycopg.OperationalError('temporary')
+        return 'run-id'
+    monkeypatch.setattr(run_stack, 'publish_results', fake)
+    monkeypatch.setattr(run_stack.time, 'sleep', lambda seconds: None)
+    assert run_stack.publish_with_retry(tmp_path, 'unused', 'unused') == 'run-id'
+    assert len(attempts) == 3

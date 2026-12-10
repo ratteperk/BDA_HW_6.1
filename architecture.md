@@ -1,28 +1,31 @@
-# Архитектура проекта
+# Архитектура итогового проекта
 
 ```mermaid
 flowchart TD
-    A["Исходный out.zip\nraw и late_delivery"] --> B["prepare_data.py\nметка ERROR и признаки\nlevel и message исключены"]
-    B --> C["data/features.parquet\nпризнаки и профиль данных"]
-    C <-->|"dvc push / pull"| D["Google Drive\nверсии данных"]
-    G["GitHub\nкод и features.parquet.dvc"] --> I["GitHub Actions\npytest и сборка образа при push"]
-    C --> E["Compose: pipeline\ntrain / validation / test\nзаполнение пропусков и масштабирование\nлогистическая регрессия"]
-    K["config.json\nпризнаки, seed, модель, пороги"] --> E
-    E --> F["Volume artifacts\nmodel.joblib, features.json, metrics.json\nthresholds.csv, workload.csv\ndata_profile.json, manifest.json, pipeline.log"]
-    F --> P["run_stack.py\nзапись результатов одной транзакцией"]
-    P --> H["Compose: db\nPostgreSQL\nmodel_runs и daily_workload"]
-    H --> J["Compose: bi\nGrafana\nкачество модели и тревоги по суткам"]
+  A["out.zip: CDR и обращения\nchurn_truth.csv: истинные даты ухода"] --> B["prepare_data.py\nочистка, отсечка, агрегация по абоненту"]
+  B --> C["data/features.parquet\nпризнаки до 30.11 и метка на 30 дней"]
+  B --> D["data/scoring_features.parquet\nсрез 30.12 без будущих меток"]
+  C <-->|"DVC push / pull"| E["Google Drive\nверсии данных и модели"]
+  D <-->|"DVC push / pull"| E
+  C --> F["pipeline.py\nнепересекающиеся абоненты 60/20/20\nрегрессия и градиентный бустинг"]
+  K["config.json"] --> F
+  F --> G["validation: модель и порог\nquality gate\ntest: итоговая оценка"]
+  G --> H["artifacts: обе модели, метрики,\npredictions.parquet, manifest, лог\nreports: EDA и сравнение"]
+  H --> I["predict.py + новый срез\nforecast.parquet и топ-100\nбудущие исходы неизвестны"]
+  D --> I
+  H --> E
+  I --> J["run_stack.py\nPostgreSQL: результаты и прогнозы\nтранзакция, ключ расчёта, retries"]
+  J --> L["Grafana\nсравнение моделей, топ-100, регионы"]
+  M["GitHub: код, конфиг, указатели DVC"] --> N["Actions: pytest и Docker build"]
+  O["telemetry/\nсохранённый анализ сбоев"] --> P["отдельный конвейер и данные\nartifacts_telemetry"]
 ```
 
-Я сохраняю код и DVC-описание данных в Git, а сам Parquet — в DVC-кэше и Google Drive.
-Для запуска Compose нужны полученные через `dvc pull` признаки. Контейнер читает их
-только для чтения. PostgreSQL хранит результаты, Grafana показывает их на дашборде.
-BI запускается после успешного завершения конвейера.
+Compose запускает `db`, `pipeline`, `bi`. Данные доступны контейнеру только для
+чтения. Модели и прогнозы сохраняются в `artifacts/`, отчёты — в `reports/`.
+Параметры доступа к базе и Google Drive остаются локально.
 
-Модель, преобразования и отчёты остаются в отдельном Docker volume. В PostgreSQL
-идентификатор расчёта служит ключом: повторный запуск обновляет ту же запись,
-а не создаёт дубликаты. Порог выбираю на validation, итоговое качество считаю на test.
-
-Сейчас разделяю записи случайно со стратификацией. Сообщения одного узла могут
-попасть в разные части и завысить качество. Для эксплуатации нужны разделение
-по узлам и проверка на следующих периодах с новыми инцидентами.
+На обучающем срезе одна строка соответствует одному абоненту. Признаки используют
+только события и поступления до отсечки. Истинная дата ухода нужна для когорты
+и целевой переменной, но исключена из признаков. Срез для нового прогноза
+не содержит будущей метки. Преобразования обучаются на train, выбор модели и
+порога идёт по validation. Test используется для итогового сравнения.

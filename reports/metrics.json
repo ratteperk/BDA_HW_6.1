@@ -1,0 +1,43 @@
+{
+  "task": "churn_30d",
+  "as_of": "2025-11-30",
+  "horizon_days": 30,
+  "horizon_end_exclusive": "2025-12-30",
+  "selected_model": "hist_gradient_boosting",
+  "threshold": 0.22828788403361194,
+  "validation": {
+    "roc_auc": 0.782843748062324,
+    "pr_auc": 0.3250759537270653,
+    "f1": 0.36231884057971014,
+    "precision": 0.430416068866571,
+    "recall": 0.31282586027111575,
+    "tn": 34875,
+    "fp": 794,
+    "fn": 1318,
+    "tp": 600
+  },
+  "test": {
+    "roc_auc": 0.7668463027176854,
+    "pr_auc": 0.2965377923017807,
+    "f1": 0.32865853658536587,
+    "precision": 0.3957415565345081,
+    "recall": 0.28102189781021897,
+    "tn": 34846,
+    "fp": 823,
+    "fn": 1379,
+    "tp": 539
+  },
+  "quality_gate_passed": true,
+  "test_prevalence": 0.05102828105461995,
+  "top100_test": {
+    "clients": 100,
+    "actual_churn": 82,
+    "precision": 0.82,
+    "recall": 0.04275286757038582
+  },
+  "split_rows": {
+    "train": 112759,
+    "validation": 37587,
+    "test": 37587
+  }
+}

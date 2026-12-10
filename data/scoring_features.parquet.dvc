@@ -1,0 +1,5 @@
+outs:
+- md5: d205ce6ddb816fad5ab02cb9d15c70ae
+  size: 5239897
+  hash: md5
+  path: scoring_features.parquet

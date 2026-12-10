@@ -1,0 +1,18 @@
+pipeline-1  | 2026-12-10 22:01:34,865 INFO Запуск прогноза оттока: d45cb5afa17237d4aad271d2017cbe6daa57beb77facc4588fe40dc1e3670f11
+pipeline-1  | 2026-12-10 22:01:35,293 INFO Данные: 187933 абонентов, 9589 будущих уходов, отсечка 2025-11-30
+pipeline-1  | 2026-12-10 22:01:35,712 INFO train: 112759 абонентов, 5753 уходов
+pipeline-1  | 2026-12-10 22:01:35,713 INFO validation: 37587 абонентов, 1918 уходов
+pipeline-1  | 2026-12-10 22:01:35,714 INFO test: 37587 абонентов, 1918 уходов
+pipeline-1  | 2026-12-10 22:01:36,515 INFO logistic_regression: обучение 0.80 с
+pipeline-1  | 2026-12-10 22:01:39,622 INFO hist_gradient_boosting: обучение 3.11 с
+pipeline-1  | 2026-12-10 22:01:44,107 INFO Готово: hist_gradient_boosting; test={'roc_auc': 0.7668463027176854, 'pr_auc': 0.2965377923017807, 'f1': 0.32865853658536587, 'precision': 0.3957415565345081, 'recall': 0.28102189781021897, 'tn': 34846, 'fp': 823, 'fn': 1379, 'tp': 539}; top100={'clients': 100, 'actual_churn': 82, 'precision': 0.82, 'recall': 0.04275286757038582}
+pipeline-1  | 2026-12-10 22:02:01,232 INFO PostgreSQL: сохранён расчёт 58899754ae28b920372748334597b33ab923fcca424ba29634ee3d570d9414a1
+
+Повторный запуск с кэшем:
+ Container telemetry-hw62-db-1 Running
+ Container telemetry-hw62-db-1 Waiting
+ Container telemetry-hw62-db-1 Healthy
+ Container telemetry-hw62-pipeline-run-fcb178de198c Creating
+ Container telemetry-hw62-pipeline-run-fcb178de198c Created
+2026-12-10 22:14:51,590 INFO CACHE HIT: данные, код, конфигурация и артефакты не изменились
+2026-12-10 22:15:14,586 INFO PostgreSQL: сохранён расчёт 58899754ae28b920372748334597b33ab923fcca424ba29634ee3d570d9414a1

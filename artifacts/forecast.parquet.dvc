@@ -1,0 +1,5 @@
+outs:
+- md5: 64837959e6a00ef467ef675d19efa908
+  size: 3965013
+  hash: md5
+  path: forecast.parquet

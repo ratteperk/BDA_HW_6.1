@@ -1,0 +1,58 @@
+{
+  "data": {
+    "archive_path": "../data/telemetry_features.parquet"
+  },
+  "preprocessing": {
+    "features": [
+      "load_pct",
+      "active_sessions",
+      "error_rate",
+      "latency_ms",
+      "temperature_c",
+      "hour",
+      "dayofweek"
+    ],
+    "test_size": 0.2,
+    "val_size": 0.2,
+    "random_state": 42
+  },
+  "model": {
+    "C": 1.0,
+    "max_iter": 1000,
+    "random_state": 42
+  },
+  "monitoring": {
+    "thresholds": [
+      0.001,
+      0.005,
+      0.01,
+      0.05,
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5,
+      0.6,
+      0.7,
+      0.8,
+      0.9,
+      0.95,
+      0.99
+    ],
+    "cost_fp": 500,
+    "cost_fn": 5000,
+    "recall_target": 0.95,
+    "fleet_nodes": 45000,
+    "engineers_per_shift": 1,
+    "shifts_per_day": 3,
+    "alert_budget_per_engineer_shift": 20
+  },
+  "artifacts": {
+    "directory": "../artifacts_telemetry"
+  },
+  "logging": {
+    "level": "INFO",
+    "file": "pipeline.log",
+    "format": "%(asctime)s %(levelname)s %(message)s"
+  }
+}

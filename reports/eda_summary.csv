@@ -1,0 +1,17 @@
+feature,stayed_mean,churned_mean
+events_previous_30,15.270527,12.830871
+events_recent_30,17.588005,11.292022
+activity_ratio,1.3449752,1.0936363
+active_days,12.478319,11.08048
+days_since_last_event,7.1025386,9.960317
+bytes_recent_30,27108154.0,19142032.0
+duration_recent_30,650.38904,417.7982
+charge_recent_30,17.57565,11.483206
+tickets_total,0.41000503,0.9448983
+tickets_recent_15,0.111591876,0.3320007
+quality_tickets,0.22155768,0.5397184
+phone_tickets,0.22439863,0.5285938
+tenure_days,2076.244,2095.3418
+segment_premium,0.15956114,0.16009039
+segment_b2b_small,0.08863054,0.093516424
+segment_b2b_large,0.030045044,0.029375978

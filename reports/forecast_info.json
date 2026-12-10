@@ -1,0 +1,27 @@
+{
+  "as_of": "2025-12-30",
+  "horizon_end_exclusive": "2026-01-29",
+  "clients": 178344,
+  "mean_risk": 0.05681876562785463,
+  "labels_available": false,
+  "psi": {
+    "events_previous_30": 0.04225963494295711,
+    "events_recent_30": 0.021300026099702534,
+    "activity_ratio": 0.15422257773994813,
+    "active_days": 0.0013383546876315684,
+    "days_since_last_event": 0.045807535589939205,
+    "bytes_recent_30": 0.000549056371107506,
+    "duration_recent_30": 0.0438780609132993,
+    "charge_recent_30": 0.04011771838013039,
+    "tickets_total": 0.0037668357117673443,
+    "tickets_recent_15": 0.0,
+    "quality_tickets": 0.0025068276553150207,
+    "phone_tickets": 0.002472972968989658,
+    "tenure_days": 0.0011115636440215929,
+    "segment_premium": 0.0,
+    "segment_b2b_small": 0.0,
+    "segment_b2b_large": 0.0
+  },
+  "alerts": [],
+  "note": "Новый период и состав оставшихся клиентов; метрики качества пока посчитать нельзя"
+}
